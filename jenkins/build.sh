@@ -41,7 +41,7 @@ STAGE=$WORKSPACE/.stage_data
 rm -rf "$STAGE" && mkdir -p "$STAGE"
 cp train.txt test.txt "$BATCH" "$STAGE/"
 printf '{"title": "%s-data", "id": "%s", "licenses": [{"name": "CC0-1.0"}]}\n' "$ROLL" "$DATA_DS" > "$STAGE/dataset-metadata.json"
-kaggle datasets version -p "$STAGE" -m "$BNAME (Jenkins build $BUILD_NUMBER)"
+kaggle datasets version -p "$STAGE" -m "$BNAME (Jenkins build $BUILD_NUMBER)" -q
 wait_dataset_ready "$DATA_DS"
 
 echo "=== (2) Start retraining on Kaggle (GPU T4 x2) ==="
@@ -49,26 +49,30 @@ sed -i "s/^EXPECTED_BATCH = .*/EXPECTED_BATCH = \"$BNAME\"/" kaggle/train.py
 kaggle kernels push -p kaggle/ --accelerator NvidiaTeslaT4
 git checkout -- kaggle/train.py
 
-echo "=== (3) Poll the Kaggle run (40 minute timeout) ==="
+echo "=== (3) Poll the Kaggle run (40 minute timeout once it runs; up to 30 minutes in Kaggle's GPU queue) ==="
 START=$(date +%s)
+RUN_START=""
 sleep 60
 while true; do
   ST=$(kaggle kernels status "$KERNEL" 2>&1 | tail -n1)
-  ELAPSED=$(( $(date +%s) - START ))
+  NOW=$(date +%s)
+  ELAPSED=$(( NOW - START ))
   echo "  [$((ELAPSED / 60))m$((ELAPSED % 60))s] $ST"
   case "$ST" in
     *COMPLETE*) break ;;
-    *ERROR*|*CANCEL*) echo "Kaggle run failed"; kaggle kernels output "$KERNEL" -p "$WORKSPACE/kaggle_fail" || true
+    *ERROR*|*CANCEL*) echo "Kaggle run failed"; kaggle kernels output "$KERNEL" -p "$WORKSPACE/kaggle_fail" -q || true
                       tail -c 3000 "$WORKSPACE"/kaggle_fail/*.log 2>/dev/null || true; exit 1 ;;
+    *RUNNING*) if [ -z "$RUN_START" ]; then RUN_START=$NOW; echo "  GPU session started after $((ELAPSED / 60)) min in Kaggle's queue"; fi ;;
   esac
-  if [ "$ELAPSED" -gt 2400 ]; then echo "Kaggle run did not finish within 40 minutes"; exit 1; fi
+  if [ -z "$RUN_START" ] && [ "$ELAPSED" -gt 1800 ]; then echo "Kaggle did not start the GPU session within 30 minutes"; exit 1; fi
+  if [ -n "$RUN_START" ] && [ $(( NOW - RUN_START )) -gt 2400 ]; then echo "Kaggle run did not finish within 40 minutes"; exit 1; fi
   sleep 30
 done
 
 echo "=== (4) Download model.pt and metrics.json ==="
 OUT=$WORKSPACE/model
 rm -rf "$OUT" && mkdir -p "$OUT"
-kaggle kernels output "$KERNEL" -p "$OUT"
+kaggle kernels output "$KERNEL" -p "$OUT" -q
 test -f "$OUT/model.pt" && test -f "$OUT/metrics.json"
 grep -ho 'GPU count: [^"\\]*' "$OUT"/*.log | head -n1 || true
 grep -ho 'test top-1 accuracy[^"\\]*' "$OUT"/*.log | head -n1 || true
@@ -107,7 +111,7 @@ EOF
   rm -rf "$CK" && mkdir -p "$CK"
   cp "$OUT/model.pt" "$OUT/metrics.json" "$CK/"
   printf '{"title": "%s-checkpoint", "id": "%s", "licenses": [{"name": "CC0-1.0"}]}\n' "$ROLL" "$CKPT_DS" > "$CK/dataset-metadata.json"
-  kaggle datasets version -p "$CK" -m "build-$BUILD_NUMBER ($BNAME, acc $NEW)"
+  kaggle datasets version -p "$CK" -m "build-$BUILD_NUMBER ($BNAME, acc $NEW)" -q
   wait_dataset_ready "$CKPT_DS"
   docker image prune -f > /dev/null || true
   echo "model deployed"
