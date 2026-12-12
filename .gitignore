@@ -1,0 +1,10 @@
+model/
+*.pt
+.stage_*/
+kaggle_fail/
+__pycache__/
+*.pyc
+.env
+kaggle.json
+access_token
+report/screenshots/raw/
